@@ -38,6 +38,8 @@ A Node.js tool for capturing BigBlueButton meeting playback sessions and exporti
   - Proper file handle management
   - Automatic resource cleanup after successful exports
   - Process timeout protection
+  - Prevents idle sleep while recording where the operating system supports it
+  - Saves checkpoints and resumes interrupted recordings of the same meeting
 
 ## Requirements
 
@@ -94,16 +96,22 @@ The recorder supports Windows, macOS, and Linux on architectures supported by No
 If recording completed but MP4 conversion failed, convert the preserved WebM without replaying the meeting:
 
 ```bash
-npm run record -- --convert temp_chunks/recording_TIMESTAMP.webm
+npm run record -- --convert temp_chunks/recording_TIMESTAMP_part1.webm
 ```
 
 The MP4 is written beside the input file by default. Choose another destination with:
 
 ```bash
-npm run record -- --convert temp_chunks/recording_TIMESTAMP.webm --output public/exports/recovered-meeting.mp4
+npm run record -- --convert temp_chunks/recording_TIMESTAMP_part1.webm --output public/exports/recovered-meeting.mp4
 ```
 
-Replace `TIMESTAMP` with the value printed by the recorder. The source WebM is never deleted by conversion-only mode. Recording mode also preserves a non-empty `temp_chunks/recording_<timestamp>.webm` whenever recording or MP4 conversion fails and prints its exact path in the error message.
+Replace `TIMESTAMP` with the value printed by the recorder. The source WebM is never deleted by conversion-only mode. Recording mode preserves its WebM segment files under `temp_chunks` if recording or conversion fails. To resume, start the recorder again and enter the same meeting URL; it will seek to the last saved checkpoint and combine the segments into one MP4.
+
+### Sleep prevention and recovery
+
+While recording or exporting, the recorder asks the operating system to prevent idle sleep. It uses `caffeinate` on macOS, PowerShell's execution-state API on Windows, and `systemd-inhibit` on Linux. If it cannot acquire a sleep inhibitor, it warns and continues recording. Closing the lid, low battery, thermal shutdown, or forced power-off can still interrupt a recording.
+
+Playback position is saved about every five seconds. If playback stalls or the network drops, the recorder saves the current WebM segment and retries up to five times. If the app or computer restarts, enter the same meeting URL again to resume from the saved checkpoint. Recovery metadata stores a hash of the meeting URL rather than the URL itself. A sudden power loss can truncate the final segment, and resuming may introduce a few seconds of overlap or loss around the checkpoint.
 
 ## Output
 

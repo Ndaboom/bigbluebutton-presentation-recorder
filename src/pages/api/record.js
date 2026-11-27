@@ -1,4 +1,7 @@
 import Recorder from '../../lib/recorder';
+import RecoveryStore from '../../lib/recovery-store';
+
+const { getMeetingKey } = RecoveryStore;
 
 // Initialize global state
 if (!global.activeRecorders) {
@@ -42,6 +45,13 @@ export default async function handler(req, res) {
     }
 
     try {
+        const meetingKey = getMeetingKey(url);
+        const alreadyRecording = [...global.activeRecorders.values()]
+            .some((activeRecorder) => activeRecorder.meetingKey === meetingKey);
+        if (alreadyRecording) {
+            return res.status(409).json({ message: 'This meeting is already being recorded' });
+        }
+
         const recorder = new Recorder();
         const recordingId = Date.now().toString();
         
@@ -77,6 +87,7 @@ export default async function handler(req, res) {
         // Start recording process in the background
         recorder.startRecording(url)
             .catch(error => {
+                if (recorder.isRecovering) return;
                 console.error('Recording error:', error);
                 broadcastProgress({ 
                     recordingId,

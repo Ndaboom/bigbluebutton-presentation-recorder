@@ -3,6 +3,14 @@ const path = require('path');
 const puppeteer = require('puppeteer');
 const { execFileSync, spawn } = require('child_process');
 const { resolveFFmpegPath } = require('./ffmpeg');
+const SleepPrevention = require('./sleep-prevention');
+const {
+    createRecoverySession,
+    findRecoverySession,
+    getMeetingKey,
+    removeRecoverySession,
+    writeRecoverySession
+} = require('./recovery-store');
 
 const BASE_TEMP_DIR = path.join(process.cwd(), 'temp_chunks');
 const EXPORT_DIR = path.join(process.cwd(), 'public', 'exports');
@@ -97,9 +105,17 @@ class Recorder {
         this.lastPlaybackProgressAt = Date.now();
         this.maxPlaybackStallMs = 5 * 60 * 1000;
         this.captureStrategy = 'captureStream';
+        this.sleepPrevention = new SleepPrevention();
+        this.meetingUrl = null;
+        this.meetingKey = null;
+        this.recoverySession = null;
+        this.recoveryAction = null;
+        this.segmentIndex = 0;
+        this.isRecovering = false;
+        this.maxRecoveryAttempts = 5;
     }
 
-    async initialize() {
+    async initialize(meetingUrl) {
         if (this.isInitialized) return;
 
         try {
@@ -109,13 +125,33 @@ class Recorder {
             ensureDir(BASE_TEMP_DIR);
             ensureDir(EXPORT_DIR);
 
-            this.sessionId = getTimestamp();
-            this.outputWebM = path.join(BASE_TEMP_DIR, `recording_${this.sessionId}.webm`);
+            const recovery = findRecoverySession(meetingUrl);
+            this.meetingKey = getMeetingKey(meetingUrl);
+            if (recovery) {
+                this.recoverySession = recovery.session;
+                this.sessionId = recovery.session.sessionId;
+                this.segmentIndex = recovery.session.segments.length;
+                this.lastPlaybackTime = Math.max(0, Number(recovery.session.playbackTime) || 0);
+                this.captureStrategy = recovery.session.captureStrategy || this.captureStrategy;
+                this.recoveryAction = ['finalizing', 'conversion_failed'].includes(recovery.session.status)
+                    ? 'finalize'
+                    : 'resume';
+                this.updateProgress(
+                    this.recoveryAction === 'finalize'
+                        ? 'Found an interrupted export; continuing MP4 conversion...'
+                        : `Found an interrupted meeting; resuming near ${formatDuration(this.lastPlaybackTime)}...`,
+                    10
+                );
+            } else {
+                this.sessionId = getTimestamp();
+                this.recoverySession = createRecoverySession(meetingUrl, this.sessionId);
+                this.segmentIndex = 0;
+                this.lastPlaybackTime = 0;
+                this.recoveryAction = null;
+            }
+
             this.outputMP4 = path.join(EXPORT_DIR, `meeting_${this.sessionId}.mp4`);
             this.publicDownloadUrl = `/exports/meeting_${this.sessionId}.mp4`;
-
-            if (fs.existsSync(this.outputWebM)) fs.unlinkSync(this.outputWebM);
-            if (fs.existsSync(this.outputMP4)) fs.unlinkSync(this.outputMP4);
 
             this.isInitialized = true;
             this.updateProgress('Environment ready', 100);
@@ -126,6 +162,53 @@ class Recorder {
                 this.errorCallback(error.message);
             }
             throw error;
+        }
+    }
+
+    prepareNextSegment() {
+        this.segmentIndex += 1;
+        const fileName = `recording_${this.sessionId}_part${this.segmentIndex}.webm`;
+        this.outputWebM = path.join(BASE_TEMP_DIR, fileName);
+
+        if (fs.existsSync(this.outputWebM)) {
+            fs.unlinkSync(this.outputWebM);
+        }
+
+        if (this.recoverySession) {
+            this.recoverySession.status = 'recording';
+            this.recoverySession.pid = process.pid;
+            writeRecoverySession(this.recoverySession);
+        }
+    }
+
+    persistRecoveryCheckpoint(playbackTime = this.lastPlaybackTime, duration = 0) {
+        if (!this.recoverySession) return;
+
+        this.recoverySession.pid = process.pid;
+        this.recoverySession.playbackTime = Math.max(0, Number(playbackTime) || 0);
+        this.recoverySession.duration = Math.max(0, Number(duration) || 0);
+        this.recoverySession.segments = [...new Set([
+            ...this.recoverySession.segments,
+            ...this.getRecoverableWebMPaths().map((filePath) => path.basename(filePath))
+        ])];
+        writeRecoverySession(this.recoverySession);
+    }
+
+    async keepComputerAwake() {
+        try {
+            await this.sleepPrevention.start();
+            this.updateProgress('Keeping the computer awake during recording...', 0);
+        } catch (error) {
+            console.warn(`Could not prevent computer sleep: ${error.message}`);
+            this.updateProgress(`Could not prevent computer sleep: ${error.message}`, 0);
+        }
+    }
+
+    async releaseSleepPrevention() {
+        try {
+            await this.sleepPrevention.stop();
+        } catch (error) {
+            console.warn(`Could not release sleep prevention: ${error.message}`);
         }
     }
 
@@ -154,7 +237,25 @@ class Recorder {
     async startRecording(meetingUrl) {
         try {
             assertSupportedRuntimeArchitecture();
-            await this.initialize();
+            this.meetingUrl = meetingUrl;
+            this.meetingKey = getMeetingKey(meetingUrl);
+            await this.initialize(meetingUrl);
+            await this.keepComputerAwake();
+
+            if (this.recoveryAction === 'finalize') {
+                const outputPath = await this.finalizeRecording();
+                if (this.progressCallback) {
+                    this.progressCallback('complete', {
+                        message: 'Recording completed successfully',
+                        filePath: outputPath,
+                        downloadUrl: this.publicDownloadUrl,
+                        captureStrategy: this.captureStrategy
+                    });
+                }
+                return;
+            }
+
+            this.prepareNextSegment();
 
             this.updateProgress('Launching browser...', 10);
             this.browser = await puppeteer.launch({
@@ -191,10 +292,13 @@ class Recorder {
 
             this.currentStep = 3;
             this.updateProgress('Accessing meeting...', 0);
-            await this.page.goto(meetingUrl, { waitUntil: 'networkidle2', timeout: 0 });
+            await this.page.goto(meetingUrl, { waitUntil: 'networkidle2', timeout: this.BASE_TIMEOUT });
             await sleep(3000);
             await this.ensureVideoReady();
             await this.applyPlayerStyling();
+            if (this.lastPlaybackTime > 0) {
+                await this.restorePlaybackPosition(this.lastPlaybackTime);
+            }
             this.updateProgress('Meeting ready', 100);
 
             this.currentStep = 4;
@@ -210,10 +314,41 @@ class Recorder {
             });
             this.startRecordingMonitor();
         } catch (error) {
-            if (this.errorCallback) this.errorCallback(error.message);
-            await this.stopRecording({ error });
+            if (this.recoveryAction === 'finalize') {
+                if (!this.isRecovering && this.errorCallback) this.errorCallback(error.message);
+                await this.releaseSleepPrevention();
+                throw error;
+            }
+            await this.stopRecording({ error, recovering: this.isRecovering });
+            if (!this.isRecovering) {
+                await this.releaseSleepPrevention();
+            }
             throw error;
         }
+    }
+
+    async restorePlaybackPosition(playbackTime) {
+        if (!this.page || playbackTime <= 0) return;
+
+        await this.page.evaluate(async (targetTime) => {
+            const video = document.querySelector('video');
+            if (!video || !Number.isFinite(video.duration) || video.duration <= targetTime) return;
+
+            await new Promise((resolve) => {
+                const timeout = setTimeout(resolve, 10000);
+                video.addEventListener('seeked', () => {
+                    clearTimeout(timeout);
+                    resolve();
+                }, { once: true });
+                video.currentTime = Math.max(0, targetTime);
+            });
+
+            try {
+                await video.play();
+            } catch (error) {
+                console.warn('Could not resume video playback automatically:', error);
+            }
+        }, playbackTime);
     }
 
     setupPageHandlers() {
@@ -228,14 +363,12 @@ class Recorder {
 
         this.page.on('error', async (err) => {
             console.error('Page error:', err);
-            if (this.errorCallback) this.errorCallback(err.message);
-            await this.stopRecording({ error: err });
+            await this.recoverInterruptedRecording(err);
         });
 
         this.page.on('pageerror', async (err) => {
             console.error('Browser page error:', err);
-            if (this.errorCallback) this.errorCallback(err.message);
-            await this.stopRecording({ error: err });
+            await this.recoverInterruptedRecording(err);
         });
     }
 
@@ -284,6 +417,12 @@ class Recorder {
         this.totalSize = 0;
         this.lastChunkPromise = Promise.resolve();
         this.writeStream = fs.createWriteStream(this.outputWebM);
+        const segmentName = path.basename(this.outputWebM);
+        if (!this.recoverySession.segments.includes(segmentName)) {
+            this.recoverySession.segments.push(segmentName);
+        }
+        this.recoverySession.status = 'recording';
+        this.persistRecoveryCheckpoint(this.lastPlaybackTime, this.recoverySession.duration);
         this.writeStream.on('error', (err) => {
             console.error('Write stream error:', err);
             if (this.errorCallback) this.errorCallback('Failed to write recording data');
@@ -478,6 +617,10 @@ class Recorder {
         }
 
         this.captureStrategy = recordingResult.strategy || 'captureStream';
+        if (this.recoverySession) {
+            this.recoverySession.captureStrategy = this.captureStrategy;
+            this.persistRecoveryCheckpoint(this.lastPlaybackTime, this.recoverySession.duration);
+        }
 
         this.updateProgress(
             this.captureStrategy === 'displayMedia'
@@ -530,7 +673,6 @@ class Recorder {
         if (!this.page) return;
 
         const interval = 5000;
-        this.lastPlaybackTime = 0;
         this.lastPlaybackProgressAt = Date.now();
 
         this.monitorInterval = setInterval(async () => {
@@ -551,8 +693,7 @@ class Recorder {
                 });
 
                 if (!status) {
-                    if (this.errorCallback) this.errorCallback('Video element disappeared');
-                    await this.stopRecording({ error: new Error('Video element disappeared') });
+                    await this.recoverInterruptedRecording(new Error('Video element disappeared'));
                     return;
                 }
 
@@ -565,10 +706,11 @@ class Recorder {
                     this.lastPlaybackProgressAt = now;
                 } else if (now - this.lastPlaybackProgressAt > this.maxPlaybackStallMs) {
                     const error = new Error('Video playback appears to be stalled');
-                    if (this.errorCallback) this.errorCallback(error.message);
-                    await this.stopRecording({ error });
+                    await this.recoverInterruptedRecording(error);
                     return;
                 }
+
+                this.persistRecoveryCheckpoint(this.lastPlaybackTime, duration);
 
                 if (this.progressCallback) {
                     this.progressCallback('progress', {
@@ -589,24 +731,76 @@ class Recorder {
 
                 const isConnected = await this.page.evaluate(() => navigator.onLine);
                 if (!isConnected) {
-                    if (this.errorCallback) this.errorCallback('Network connection lost during recording');
-                    await this.stopRecording({ error: new Error('Network connection lost during recording') });
+                    await this.recoverInterruptedRecording(new Error('Network connection lost during recording'));
                 }
             } catch (error) {
                 console.error('Monitor error:', error);
-                if (this.errorCallback) this.errorCallback(error.message);
-                await this.stopRecording({ error });
+                await this.recoverInterruptedRecording(error);
             }
         }, interval);
     }
 
-    async stopRecording({ reason, error } = {}) {
+    async recoverInterruptedRecording(error) {
+        if (this.isStopping || this.isRecovering) return;
+        if (!this.meetingUrl) {
+            await this.stopRecording({ error });
+            await this.releaseSleepPrevention();
+            return;
+        }
+
+        this.isRecovering = true;
+        let latestError = error;
+        await this.stopRecording({ error: latestError, recovering: true });
+
+        for (let attempt = 1; attempt <= this.maxRecoveryAttempts; attempt += 1) {
+            this.isStopping = false;
+            const delayMs = Math.min(5000 * (2 ** (attempt - 1)), 30000);
+            this.updateProgress(
+                `Recording interrupted. Reconnecting in ${Math.ceil(delayMs / 1000)}s (attempt ${attempt}/${this.maxRecoveryAttempts})...`,
+                0
+            );
+            await sleep(delayMs);
+
+            try {
+                await this.startRecording(this.meetingUrl);
+                this.isRecovering = false;
+                return;
+            } catch (retryError) {
+                latestError = retryError;
+                console.warn(`Recording resume attempt ${attempt} failed: ${retryError.message}`);
+            }
+        }
+
+        this.isRecovering = false;
+        this.isStopping = false;
+        await this.stopRecording({ error: latestError });
+        await this.releaseSleepPrevention();
+    }
+
+    async stopRecording({ reason, error, recovering = false } = {}) {
         if (this.isStopping) return;
         this.isStopping = true;
 
         if (this.monitorInterval) {
             clearInterval(this.monitorInterval);
             this.monitorInterval = null;
+        }
+
+        if (this.page) {
+            try {
+                const playbackState = await this.page.evaluate(() => {
+                    const video = document.querySelector('video');
+                    return video
+                        ? { currentTime: video.currentTime || 0, duration: video.duration || 0 }
+                        : null;
+                });
+                if (playbackState) {
+                    this.lastPlaybackTime = Math.max(this.lastPlaybackTime, playbackState.currentTime);
+                    this.persistRecoveryCheckpoint(this.lastPlaybackTime, playbackState.duration);
+                }
+            } catch {
+                // Keep the most recent checkpoint if the page is already unavailable.
+            }
         }
 
         if (reason && this.progressCallback) {
@@ -696,26 +890,41 @@ class Recorder {
         this.page = null;
 
         if (error) {
-            const recoverablePath = this.getRecoverableWebMPath();
-            const message = error.message || String(error);
-            if (recoverablePath) {
-                console.error(`Recording data preserved at: ${recoverablePath}`);
-            } else {
-                this.cleanupTempFiles();
+            if (this.recoverySession) {
+                this.recoverySession.status = 'interrupted';
+                this.persistRecoveryCheckpoint();
             }
+
+            const recoverablePaths = this.getRecoverableWebMPaths();
+            const message = error.message || String(error);
+            if (recoverablePaths.length) {
+                console.error(`Recording data preserved at: ${recoverablePaths.join(', ')}`);
+            } else if (!recovering) {
+                this.cleanupTempFiles();
+                if (this.recoverySession) {
+                    removeRecoverySession(this.recoverySession.sessionId);
+                    this.recoverySession = null;
+                }
+            }
+
+            if (recovering) {
+                this.updateProgress('Saved checkpoint. Preparing to resume the meeting...', 0);
+                return;
+            }
+
             if (this.errorCallback) {
                 this.errorCallback(
-                    recoverablePath
-                        ? `${message}. WebM preserved at: ${recoverablePath}`
+                    recoverablePaths.length
+                        ? `${message}. ${recoverablePaths.length} WebM segment(s) preserved. Start the same meeting URL again to resume.`
                         : message
                 );
             }
+            await this.releaseSleepPrevention();
             return;
         }
 
         try {
-            const outputPath = await this.convertToMP4();
-            this.cleanupTempFiles();
+            const outputPath = await this.finalizeRecording();
             if (this.progressCallback) {
                 this.progressCallback('complete', {
                     message: 'Recording completed successfully',
@@ -726,17 +935,48 @@ class Recorder {
             }
         } catch (conversionError) {
             console.error('Conversion error:', conversionError);
-            const recoverablePath = this.getRecoverableWebMPath();
-            if (recoverablePath) {
-                console.error(`Recording data preserved at: ${recoverablePath}`);
+            const recoverablePaths = this.getRecoverableWebMPaths();
+            if (this.recoverySession) {
+                this.recoverySession.status = 'conversion_failed';
+                writeRecoverySession(this.recoverySession);
+            }
+            if (recoverablePaths.length) {
+                console.error(`Recording data preserved at: ${recoverablePaths.join(', ')}`);
             }
             if (this.errorCallback) {
                 this.errorCallback(
-                    recoverablePath
-                        ? `${conversionError.message}. WebM preserved at: ${recoverablePath}`
+                    recoverablePaths.length
+                        ? `${conversionError.message}. ${recoverablePaths.length} WebM segment(s) preserved; retry the same meeting URL to retry export.`
                         : conversionError.message
                 );
             }
+            await this.releaseSleepPrevention();
+        }
+    }
+
+    async finalizeRecording() {
+        if (this.recoverySession) {
+            this.recoverySession.status = 'finalizing';
+            this.persistRecoveryCheckpoint();
+        }
+
+        try {
+            const outputPath = await this.convertSegmentsToMP4();
+            this.cleanupTempFiles();
+            if (this.recoverySession) {
+                removeRecoverySession(this.recoverySession.sessionId);
+                this.recoverySession = null;
+            }
+            this.recoveryAction = null;
+            await this.releaseSleepPrevention();
+            return outputPath;
+        } catch (error) {
+            if (this.recoverySession) {
+                this.recoverySession.status = 'conversion_failed';
+                writeRecoverySession(this.recoverySession);
+            }
+            await this.releaseSleepPrevention();
+            throw error;
         }
     }
 
@@ -755,7 +995,36 @@ class Recorder {
         return this.convertToMP4(resolvedInputPath, resolvedOutputPath);
     }
 
-    async convertToMP4(inputPath = this.outputWebM, outputPath = this.outputMP4) {
+    async convertSegmentsToMP4() {
+        const segmentPaths = this.getRecoverableWebMPaths();
+        if (!segmentPaths.length) {
+            throw new Error('No recorded video segments were found to convert');
+        }
+
+        if (segmentPaths.length === 1) {
+            return this.convertToMP4(segmentPaths[0], this.outputMP4);
+        }
+
+        const concatListPath = path.join(BASE_TEMP_DIR, `concat_${this.sessionId}.ffconcat`);
+        const listContents = segmentPaths
+            .map((segmentPath) => `file '${segmentPath.replace(/'/g, "'\\''")}'`)
+            .join('\n');
+
+        fs.writeFileSync(concatListPath, `${listContents}\n`);
+        try {
+            return await this.convertToMP4(concatListPath, this.outputMP4, { concat: true });
+        } finally {
+            try {
+                fs.unlinkSync(concatListPath);
+            } catch (error) {
+                if (error.code !== 'ENOENT') {
+                    console.warn(`Could not remove FFmpeg segment list: ${error.message}`);
+                }
+            }
+        }
+    }
+
+    async convertToMP4(inputPath = this.outputWebM, outputPath = this.outputMP4, { concat = false } = {}) {
         if (!inputPath || !fs.existsSync(inputPath)) {
             throw new Error('No recording data found to convert');
         }
@@ -764,8 +1033,15 @@ class Recorder {
             throw new Error('No MP4 output path was provided');
         }
 
-        const stats = fs.statSync(inputPath);
-        if (!stats.size) {
+        const inputPaths = concat ? this.getRecoverableWebMPaths() : [inputPath];
+        const inputSize = inputPaths.reduce((total, filePath) => {
+            try {
+                return total + fs.statSync(filePath).size;
+            } catch {
+                return total;
+            }
+        }, 0);
+        if (!inputSize) {
             throw new Error('Recorded file is empty');
         }
 
@@ -781,6 +1057,7 @@ class Recorder {
         await new Promise((resolve, reject) => {
             const ffmpegArgs = [
                 '-y',
+                ...(concat ? ['-f', 'concat', '-safe', '0'] : []),
                 '-i', inputPath,
                 '-vf', `fps=${FFMPEG_OUTPUT_FPS}`,
                 '-c:v', 'libx264',
@@ -836,7 +1113,7 @@ class Recorder {
                 reject(new Error(`FFmpeg error: ${err.message}`));
             });
 
-            const fileSizeMB = stats.size / (1024 * 1024);
+            const fileSizeMB = inputSize / (1024 * 1024);
             const estimatedDurationMs = Math.max(this.BASE_TIMEOUT, fileSizeMB * 10000 * 5);
             const timeout = setTimeout(() => {
                 try {
@@ -861,13 +1138,37 @@ class Recorder {
     }
 
     cleanupTempFiles() {
-        try {
-            if (this.outputWebM && fs.existsSync(this.outputWebM)) {
-                fs.unlinkSync(this.outputWebM);
+        for (const filePath of this.getRecoverableWebMPaths()) {
+            try {
+                fs.unlinkSync(filePath);
+            } catch (error) {
+                if (error.code !== 'ENOENT') {
+                    console.warn(`Failed to remove temporary recording file ${filePath}: ${error.message}`);
+                }
             }
-        } catch (error) {
-            console.warn('Failed to remove temporary recording file:', error.message);
         }
+    }
+
+    getRecoverableWebMPaths() {
+        const segmentNames = this.recoverySession?.segments || [];
+        const candidates = [
+            ...segmentNames
+                .filter((segmentName) =>
+                    typeof segmentName === 'string' &&
+                    path.basename(segmentName) === segmentName &&
+                    /^recording_[\w-]+_part\d+\.webm$/.test(segmentName)
+                )
+                .map((segmentName) => path.join(BASE_TEMP_DIR, segmentName)),
+            this.outputWebM
+        ].filter(Boolean);
+
+        return [...new Set(candidates)].filter((filePath) => {
+            try {
+                return fs.statSync(filePath).size > 0;
+            } catch {
+                return false;
+            }
+        });
     }
 
     getRecoverableWebMPath() {
